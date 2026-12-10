@@ -1,0 +1,76 @@
+name: Release schemas
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: schema-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Discover upstream tags
+        id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/discover.sh
+      - name: Inspect existing release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ steps.versions.outputs.tag }}
+          ECS_SHA: ${{ steps.versions.outputs.ecs_sha }}
+          APM_SHA: ${{ steps.versions.outputs.apm_sha }}
+        run: bash .github/scripts/inspect-release.sh
+      - name: Check out release commit
+        if: steps.release.outputs.state != 'published'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.release.outputs.ref }}
+          persist-credentials: false
+      - if: steps.release.outputs.state != 'published'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - if: steps.release.outputs.state != 'published'
+        uses: open-telemetry/weaver/.github/actions/setup-weaver@b53b64a67a6e6f452046471ccfc117d8f6db416b # v0.29.0
+        with:
+          version: 0.29.0
+      - name: Test and build schemas
+        if: steps.release.outputs.state != 'published'
+        env:
+          ECS_VERSION: ${{ steps.versions.outputs.ecs_version }}
+          ECS_REV: ${{ steps.versions.outputs.ecs_sha }}
+          APM_VERSION: ${{ steps.versions.outputs.apm_version }}
+          APM_REV: ${{ steps.versions.outputs.apm_sha }}
+          SCHEMA_BASE: https://github.com/${{ github.repository }}/releases/download
+          SCHEMA_SUFFIX: /resolved.yaml
+        run: |
+          go test ./...
+          make generate
+          mkdir -p build/release-assets
+          cp build/registry/manifest.yaml build/release-assets/definition-manifest.yaml
+      - name: Publish release
+        if: steps.release.outputs.state != 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_STATE: ${{ steps.release.outputs.state }}
+          TARGET_TAG: ${{ steps.versions.outputs.tag }}
+          ECS_VERSION: ${{ steps.versions.outputs.ecs_version }}
+          ECS_SHA: ${{ steps.versions.outputs.ecs_sha }}
+          APM_VERSION: ${{ steps.versions.outputs.apm_version }}
+          APM_SHA: ${{ steps.versions.outputs.apm_sha }}
+        run: bash .github/scripts/publish-release.sh
