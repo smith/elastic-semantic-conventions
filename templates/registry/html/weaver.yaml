@@ -1,0 +1,5 @@
+templates:
+  - pattern: registry.html.j2
+    filter: "."
+    application_mode: single
+    file_name: index.html

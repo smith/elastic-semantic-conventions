@@ -1,0 +1,161 @@
+{% set registry = params.registry | default("registry") %}
+{% set version = params.version | default("") %}
+{% set names = {"ecs": "Elastic Common Schema", "apm": "Elastic APM", "combined": "Combined registry", "otel-export": "OpenTelemetry attributes"} %}
+{% set title = names[registry] | default("Semantic convention registry") %}
+{% macro external_link(url, label) -%}
+  <a href="{{ url | e }}" target="_blank" rel="external noopener noreferrer">{{ label | e }}<span class="external-icon" aria-hidden="true">↗</span><span class="visually-hidden"> (opens in a new tab)</span></a>
+{%- endmacro %}
+{% macro type_label(value) -%}
+  {%- if value is mapping -%}
+    {%- if value.members is defined -%}enum{%- else -%}object{%- endif -%}
+  {%- else -%}{{ value | e }}{%- endif -%}
+{%- endmacro %}
+{% macro properties(object, compact_attributes=false, skip_shown=false) %}
+  <div class="detail-body">
+    <div class="detail-table-wrap"><table class="property-table"><tbody>
+    {% for key in object %}
+      {% set value = object[key] %}
+      {% if not (skip_shown and key in ["key", "brief", "note"]) and not (value is sequence and value is not string and value | length > 0 and value[0] is mapping and value[0].key is defined) %}
+      <tr><th scope="row">{{ key | replace("_", " ") | e }}</th><td>
+        {% if key == "elastic.apm.description_source" and value is string and value.startswith("https://github.com/elastic/apm-data/") %}
+        {{ external_link(value.split("#")[0], "View APM intake specification") }}
+        {% if value.split("#") | length > 1 %}<span class="source-pointer">#{{ value.split("#")[1] | e }}</span>{% endif %}
+        {% else %}{{ render_value(value) }}{% endif %}
+      </td></tr>
+      {% endif %}
+    {% endfor %}
+    </tbody></table></div>
+    {% for key in object %}
+      {% set value = object[key] %}
+      {% if value is sequence and value is not string and value | length > 0 and value[0] is mapping and value[0].key is defined %}
+      <h4>{{ key | replace("_", " ") | e }}</h4>
+      {{ render_value(value, compact_attributes) }}
+      {% endif %}
+    {% endfor %}
+  </div>
+{% endmacro %}
+{% macro render_value(value, compact_attributes=false) %}
+  {%- if value is none -%}
+    <span class="empty-value">Not specified</span>
+  {%- elif value is mapping -%}
+    {%- if value | length -%}{{ properties(value) }}{%- else -%}<span class="empty-value">Not specified</span>{%- endif -%}
+  {%- elif value is sequence and value is not string -%}
+    {%- if not value -%}
+      <span class="empty-value">None</span>
+    {%- elif value[0] is mapping and value[0].key is defined -%}
+      <div class="detail-table-wrap"><table class="attribute-detail-table">
+        <thead><tr><th scope="col">Field</th><th scope="col">Type</th><th scope="col">Description</th><th scope="col">Requirement</th></tr></thead>
+        <tbody>
+        {% for field in value %}
+          {% set source = (field.annotations | default({}))["elastic.source"] | default("OpenTelemetry") %}
+          <tr><td><code>{{ field.key | e }}</code></td><td><code class="type">{{ type_label(field.type) }}</code></td>
+          <td><span class="value-text">{{ field.brief | default("") | e }}</span>{% if field.note %}<p class="field-note">{{ field.note | e }}</p>{% endif %}
+          {% if compact_attributes %}<a class="detail-link" href="#field-{{ source | e }}-{{ field.key | e }}">View field definition</a>
+          {% else %}<details class="field-details"><summary>View definition</summary>{{ properties(field, false, true) }}</details>{% endif %}</td>
+          <td>{{ render_value(field.requirement_level | default("")) }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table></div>
+    {%- else -%}
+      <ul class="value-list">{% for item in value %}<li>{{ render_value(item) }}</li>{% endfor %}</ul>
+    {%- endif -%}
+  {%- else -%}
+    <span class="value-text">{{ value | e }}</span>
+  {%- endif -%}
+{% endmacro %}
+{% macro attribute_row(attr) %}
+{% set source = (attr.annotations | default({}))["elastic.source"] | default("OpenTelemetry") %}
+      <tr data-field data-search="{{ attr.key | e }} {{ attr.brief | default("") | e }} {{ source | e }}">
+        <td><a class="field-link" id="field-{{ source | e }}-{{ attr.key | e }}" href="#field-{{ source | e }}-{{ attr.key | e }}"><code>{{ attr.key | e }}</code></a></td>
+        <td><code class="type">{{ type_label(attr.type) }}</code></td>
+        <td><div class="field-brief">{{ attr.brief | default("") | e }}</div>{% if attr.note %}<p class="field-note">{{ attr.note | e }}</p>{% endif %}<details class="field-details"><summary>View definition</summary>{{ properties(attr, false, true) }}</details></td>
+        <td><span class="badge">{{ source | e }}</span></td>
+      </tr>
+{% endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title | e }} | Elastic semantic conventions</title>
+  <style>{% include "style.css.j2" %}</style>
+</head>
+<body>
+  <a class="skip-link" href="#content">Skip to content</a>
+  <header class="site-header">
+    <a class="brand" href="../../../"><img class="brand-mark" src="https://raw.githubusercontent.com/elastic/eui/c6cceecef2d593cfdac0ba991a3aff5cefd6ac31/packages/eui/src/components/icon/svgs/logo_elastic.svg" alt="" width="32" height="32"><span>Elastic semantic conventions</span></a>
+    <a class="header-link" href="../../../">All versions <span aria-hidden="true">&rarr;</span></a>
+  </header>
+  <div class="site-layout">
+    <aside class="sidebar">
+      <nav aria-label="Registry navigation">
+        <p class="nav-eyebrow">Elastic semantic conventions{% if version %} <span class="version">{{ version | e }}</span>{% endif %}</p>
+        <a class="nav-overview" href="../../../">Overview</a>
+        <p class="nav-heading">Registries</p>
+        <a class="nav-link{% if registry == "combined" %} active{% endif %}" href="../combined/"{% if registry == "combined" %} aria-current="page"{% endif %}>Combined registry</a>
+        <a class="nav-link{% if registry == "ecs" %} active{% endif %}" href="../ecs/"{% if registry == "ecs" %} aria-current="page"{% endif %}>Elastic Common Schema</a>
+        <a class="nav-link{% if registry == "apm" %} active{% endif %}" href="../apm/"{% if registry == "apm" %} aria-current="page"{% endif %}>Elastic APM</a>
+        <a class="nav-link{% if registry == "otel-export" %} active{% endif %}" href="../otel-export/"{% if registry == "otel-export" %} aria-current="page"{% endif %}>OpenTelemetry attributes</a>
+        <p class="nav-heading">On this page</p>
+        <a class="nav-link" href="#attributes">Attributes</a>
+        <a class="nav-link" href="#groups">Attribute groups</a>
+        <a class="nav-link" href="#spans">Spans</a>
+        <a class="nav-link" href="#metrics">Metrics</a>
+        <a class="nav-link" href="#events">Events</a>
+        <a class="nav-link" href="#entities">Entities</a>
+      </nav>
+    </aside>
+    <main id="content" class="main-content">
+      <nav class="breadcrumbs" aria-label="Breadcrumb"><a href="../../../">Home</a><span>/</span><span>{{ title | e }}</span></nav>
+      <div class="page-header">
+        <p class="eyebrow">Reference{% if version %} <span class="eyebrow-separator">/</span> {{ version | e }}{% endif %}</p>
+        <h1>{{ title | e }}</h1>
+        {% if params.description | default("") %}<p class="lead">{{ params.description | e }}</p>{% endif %}
+      </div>
+      <section aria-labelledby="attributes">
+        <div class="section-heading"><div><p class="eyebrow">Field reference</p><h2 id="attributes">Attributes</h2><p>Named fields and their definitions. OpenTelemetry uses attributes as key-value data attached to telemetry; ECS and APM entries here describe document fields. {{ external_link("https://opentelemetry.io/docs/concepts/signals/traces/#attributes", "About OpenTelemetry attributes") }}.</p></div></div>
+        <div class="search-wrap"><label for="field-search">Filter attributes</label><input id="field-search" type="search" placeholder="Search field names, descriptions, or sources" autocomplete="off"><p id="search-status" class="search-status" role="status" aria-live="polite"></p></div>
+        <div class="table-wrap">
+          <table><thead><tr><th scope="col">Field</th><th scope="col">Type</th><th scope="col">Description</th><th scope="col">Source</th></tr></thead><tbody>
+{% for attr in ctx.registry.attributes %}
+{{ attribute_row(attr) }}
+{% endfor %}
+{% if not ctx.registry.attributes %}
+{% for group in ctx.registry.attribute_groups %}
+{% for attr in group.attributes %}
+{{ attribute_row(attr) }}
+{% endfor %}
+{% endfor %}
+{% endif %}
+          </tbody></table>
+        </div>
+      </section>
+      <section class="reference-section"><p class="eyebrow">Registry reference</p><h2 id="groups">Attribute groups</h2><p class="section-description">Named collections of attributes that can be reused by other registry definitions. {{ external_link("https://opentelemetry.io/docs/specs/semconv/how-to-write-conventions/#defining-attributes", "About defining attributes") }}.</p><ul class="reference-list">{% for group in ctx.registry.attribute_groups %}<li><details><summary><code>{{ group.id | e }}</code><span>{{ group.brief | default("") | e }}</span></summary>{{ properties(group, true) }}</details></li>{% endfor %}</ul></section>
+      <section class="reference-section"><h2 id="spans">Spans</h2><p class="section-description">Conventions for operations represented as spans within a trace. {{ external_link("https://opentelemetry.io/docs/specs/semconv/general/trace/", "About span conventions") }}.</p><ul class="reference-list">{% for span in ctx.registry.spans %}<li><details><summary><code>{{ span.type | e }}</code><span>{{ span.brief | default("") | e }}</span></summary>{{ properties(span) }}</details></li>{% endfor %}</ul></section>
+      <section class="reference-section"><h2 id="metrics">Metrics</h2><p class="section-description">Conventions for measurements, including their instruments, units, and attributes. {{ external_link("https://opentelemetry.io/docs/specs/semconv/general/metrics/", "About metric conventions") }}.</p><ul class="reference-list">{% for metric in ctx.registry.metrics %}<li><details><summary><code>{{ metric.name | e }}</code><span>{{ metric.brief | default("") | e }}</span></summary>{{ properties(metric) }}</details></li>{% endfor %}</ul></section>
+      <section class="reference-section"><h2 id="events">Events</h2><p class="section-description">Conventions for named occurrences at a point in time and their associated data. {{ external_link("https://opentelemetry.io/docs/specs/semconv/general/events/", "About event conventions") }}.</p><ul class="reference-list">{% for event in ctx.registry.events %}<li><details><summary><code>{{ event.name | e }}</code><span>{{ event.brief | default("") | e }}</span></summary>{{ properties(event) }}</details></li>{% endfor %}</ul></section>
+      <section class="reference-section"><h2 id="entities">Entities</h2><p class="section-description">Conventions for objects associated with telemetry, including their identifying and descriptive attributes. {{ external_link("https://opentelemetry.io/docs/specs/otel/entities/", "About entities") }}.</p><ul class="reference-list">{% for entity in ctx.registry.entities %}<li><details><summary><code>{{ entity.type | e }}</code><span>{{ entity.brief | default("") | e }}</span></summary>{{ properties(entity) }}</details></li>{% endfor %}</ul></section>
+      <footer class="footer">Generated with Weaver &middot; <a href="../../../">All registry versions</a></footer>
+    </main>
+  </div>
+  <script>
+    const search = document.getElementById("field-search");
+    const status = document.getElementById("search-status");
+    const fields = Array.from(document.querySelectorAll("[data-field]"));
+    let timer;
+    search.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const query = search.value.trim().toLowerCase();
+        let visible = 0;
+        fields.forEach((field) => {
+          const matches = field.dataset.search.toLowerCase().includes(query);
+          field.hidden = !matches;
+          if (matches) visible++;
+        });
+        status.textContent = query ? `${visible} of ${fields.length} attributes shown` : "";
+      }, 120);
+    });
+  </script>
+</body>
+</html>

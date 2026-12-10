@@ -15,14 +15,14 @@ if [[ -z "$release" ]]; then
   exit 0
 fi
 
-if ! jq -e --arg ecs "ECS commit: ${ECS_SHA}" --arg apm "APM commit: ${APM_SHA}" \
-  '(.body // "" | split("\n")) as $lines | ($lines | index($ecs)) != null and ($lines | index($apm)) != null' <<< "$release" > /dev/null; then
+if ! jq -e --arg ecs "ECS commit: ${ECS_SHA}" --arg apm "APM commit: ${APM_SHA}" --arg otel "OTel commit: ${OTEL_SHA}" \
+  '(.body // "" | split("\n")) as $lines | ($lines | index($ecs)) != null and ($lines | index($apm)) != null and ($lines | index($otel)) != null' <<< "$release" > /dev/null; then
   echo "Release ${TARGET_TAG} does not match the selected source commits." >&2
   exit 1
 fi
 
 if [[ $(jq -r '.draft' <<< "$release") == false ]]; then
-  if ! jq -e '[.assets[].name] | (index("resolved.yaml") != null and index("manifest.yaml") != null and index("elastic.yaml") != null and index("definition-manifest.yaml") != null)' <<< "$release" > /dev/null; then
+  if ! jq -e '[.assets[].name] as $a | (["ecs","apm","combined","otel-export"] | map(. as $n | [$n+".yaml",$n+"-definition-manifest.yaml",$n+"-manifest.yaml",$n+"-resolved.yaml",$n+"-docs.html"]) | add) + ["otel-manifest.yaml","otel-resolved.yaml"] | all(.[]; . as $n | $a | index($n) != null)' <<< "$release" > /dev/null; then
     echo "Published release ${TARGET_TAG} is missing required assets; refusing to modify it." >&2
     exit 1
   fi

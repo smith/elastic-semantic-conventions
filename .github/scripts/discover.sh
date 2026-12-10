@@ -25,5 +25,4 @@ fi
   echo "ecs_sha=$ecs_sha"
   echo "apm_version=$apm_version"
   echo "apm_sha=$apm_sha"
-  echo "tag=${ecs_version}+apm${apm_version}"
 } >> "$GITHUB_OUTPUT"

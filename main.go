@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -19,75 +20,233 @@ import (
 )
 
 type ecsField struct {
-	Type        string   `yaml:"type"`
-	Short       string   `yaml:"short"`
-	Description string   `yaml:"description"`
-	Normalize   []string `yaml:"normalize"`
+	Type        string           `yaml:"type"`
+	Short       string           `yaml:"short"`
+	Description string           `yaml:"description"`
+	Normalize   []string         `yaml:"normalize"`
+	OTel        []map[string]any `yaml:"otel"`
 }
 
 type attribute struct {
-	Key         string            `yaml:"key"`
-	Type        string            `yaml:"type"`
-	Brief       string            `yaml:"brief"`
-	Note        string            `yaml:"note,omitempty"`
-	Stability   string            `yaml:"stability"`
-	Annotations map[string]string `yaml:"annotations"`
+	Key         string         `yaml:"key"`
+	Type        string         `yaml:"type"`
+	Brief       string         `yaml:"brief"`
+	Note        string         `yaml:"note,omitempty"`
+	Stability   string         `yaml:"stability"`
+	Annotations map[string]any `yaml:"annotations"`
 }
 
 type definition struct {
-	FileFormat string      `yaml:"file_format"`
-	Attributes []attribute `yaml:"attributes"`
+	FileFormat      string           `yaml:"file_format"`
+	Attributes      []attribute      `yaml:"attributes,omitempty"`
+	AttributeGroups []attributeGroup `yaml:"attribute_groups,omitempty"`
+	Imports         *registryImports `yaml:"imports,omitempty"`
+}
+
+type attributeRef struct {
+	Ref string `yaml:"ref"`
+}
+
+type attributeGroup struct {
+	ID         string         `yaml:"id"`
+	Visibility string         `yaml:"visibility"`
+	Brief      string         `yaml:"brief"`
+	Stability  string         `yaml:"stability"`
+	Attributes []attributeRef `yaml:"attributes"`
+}
+
+type registryImports struct {
+	AttributeGroups []string `yaml:"attribute_groups"`
+	Metrics         []string `yaml:"metrics"`
+	Spans           []string `yaml:"spans"`
+	Events          []string `yaml:"events"`
+	Entities        []string `yaml:"entities"`
 }
 
 type manifest struct {
-	FileFormat  string `yaml:"file_format"`
-	SchemaURL   string `yaml:"schema_url"`
-	Description string `yaml:"description"`
+	FileFormat   string       `yaml:"file_format"`
+	SchemaURL    string       `yaml:"schema_url"`
+	Description  string       `yaml:"description"`
+	Dependencies []dependency `yaml:"dependencies,omitempty"`
+}
+
+type dependency struct {
+	SchemaURL    string `yaml:"schema_url"`
+	RegistryPath string `yaml:"registry_path"`
 }
 
 var releaseVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 
-func registryManifest(ecsVersion, apmVersion, schemaBase, schemaSuffix string) (manifest, error) {
-	if !releaseVersion.MatchString(ecsVersion) || !releaseVersion.MatchString(apmVersion) {
-		return manifest{}, fmt.Errorf("ECS and APM versions must be release versions in MAJOR.MINOR.PATCH form")
+func registryManifest(registryVersion, ecsVersion, apmVersion, ecsOTelVersion, otelVersion, otelPath, schemaBase string) (manifest, error) {
+	for _, version := range []string{registryVersion, ecsVersion, apmVersion, ecsOTelVersion, otelVersion} {
+		if !releaseVersion.MatchString(version) {
+			return manifest{}, fmt.Errorf("registry and source versions must be release versions in MAJOR.MINOR.PATCH form: %q", version)
+		}
+	}
+	if otelPath == "" {
+		return manifest{}, fmt.Errorf("OTel registry path is required")
 	}
 	base, err := url.Parse(schemaBase)
 	if err != nil || base == nil || (base.Scheme != "https" && base.Scheme != "http") || base.Host == "" || base.RawQuery != "" || base.Fragment != "" || base.User != nil {
 		return manifest{}, fmt.Errorf("invalid schema base URL %q: expected an absolute HTTP(S) URL without credentials, query, or fragment", schemaBase)
 	}
-	if schemaSuffix != "" && (!strings.HasPrefix(schemaSuffix, "/") || strings.ContainsAny(schemaSuffix, "?#") || strings.Contains(schemaSuffix, "..")) {
-		return manifest{}, fmt.Errorf("invalid schema URL suffix %q", schemaSuffix)
-	}
-	base.Path = strings.TrimRight(base.Path, "/") + "/" + ecsVersion + "+apm" + apmVersion + schemaSuffix
+	base.Path = strings.TrimRight(base.Path, "/") + "/" + registryVersion
 	base.RawPath = ""
 	return manifest{
-		FileFormat:  "definition_manifest/2.0",
-		SchemaURL:   base.String(),
-		Description: fmt.Sprintf("Elastic Common Schema %s and apm-data %s document fields.", ecsVersion, apmVersion),
+		FileFormat:   "definition_manifest/2.0",
+		SchemaURL:    base.String(),
+		Description:  fmt.Sprintf("Elastic Common Schema %s and apm-data %s document fields. ECS OTel alignment: %s; OTel dependency: %s.", ecsVersion, apmVersion, ecsOTelVersion, otelVersion),
+		Dependencies: []dependency{{SchemaURL: "https://opentelemetry.io/schemas/" + otelVersion, RegistryPath: otelPath}},
 	}, nil
 }
 
 func main() {
 	ecs := flag.String("ecs", "", "path to ECS ecs_flat.yml")
 	apm := flag.String("apm", "", "path to apm-data model/modeljson/internal")
+	apmSpec := flag.String("apm-spec", "", "path to apm-data input/elasticapm/docs/spec/v2")
 	ecsVersion := flag.String("ecs-version", "", "ECS release version (MAJOR.MINOR.PATCH)")
 	apmVersion := flag.String("apm-version", "", "apm-data release version (MAJOR.MINOR.PATCH)")
+	registryVersion := flag.String("registry-version", "", "Elastic registry version (MAJOR.MINOR.PATCH)")
+	ecsOTelVersion := flag.String("ecs-otel-version", "", "OTel semantic conventions version pinned by ECS")
+	otelVersion := flag.String("otel-version", "", "OTel semantic conventions dependency version")
+	otelPath := flag.String("otel-registry", "", "OTel dependency registry path")
 	schemaBase := flag.String("schema-base", "https://example.invalid/elastic-semconv", "base URL for the versioned registry schema URL")
-	schemaSuffix := flag.String("schema-suffix", "", "optional path after the version in the schema URL")
-	out := flag.String("out", "", "output definition YAML")
+	splitOut := flag.String("registries-out", "", "directory for separate ECS, APM and combined registries")
+	otelResolved := flag.String("otel-resolved", "", "resolved OTel dependency schema")
 	flag.Parse()
-	if *ecs == "" || *apm == "" || *ecsVersion == "" || *apmVersion == "" || *out == "" || flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "usage: generator -ecs ecs_flat.yml -apm model/modeljson/internal -ecs-version VERSION -apm-version VERSION -out elastic.yaml")
+	if *ecs == "" || *apm == "" || *apmSpec == "" || *ecsVersion == "" || *apmVersion == "" || *registryVersion == "" || *ecsOTelVersion == "" || *otelVersion == "" || *otelPath == "" || *splitOut == "" || *otelResolved == "" || flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: generator -ecs ecs_flat.yml -apm model/modeljson/internal -apm-spec input/elasticapm/docs/spec/v2 -ecs-version VERSION -apm-version VERSION -registry-version VERSION -ecs-otel-version VERSION -otel-version VERSION -otel-registry PATH -otel-resolved FILE -registries-out DIR")
 		os.Exit(2)
 	}
-	if err := run(*ecs, *apm, *out, *ecsVersion, *apmVersion, *schemaBase, *schemaSuffix); err != nil {
+	if _, err := registryManifest(*registryVersion, *ecsVersion, *apmVersion, *ecsOTelVersion, *otelVersion, *otelPath, *schemaBase); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := generateRegistries(*ecs, *apm, *apmSpec, *otelResolved, *splitOut, *registryVersion, *ecsVersion, *apmVersion, *ecsOTelVersion, *otelVersion, *otelPath, *schemaBase); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func run(ecsPath, apmPath, outPath, ecsVersion, apmVersion, schemaBase, schemaSuffix string) error {
-	registry, err := registryManifest(ecsVersion, apmVersion, schemaBase, schemaSuffix)
+func generateRegistries(ecsPath, apmPath, specPath, otelResolved, output, version, ecsVersion, apmVersion, ecsOTelVersion, otelVersion, otelPath, base string) error {
+	data, err := os.ReadFile(ecsPath)
+	if err != nil {
+		return fmt.Errorf("read ECS: %w", err)
+	}
+	ecs, err := readECS(data)
+	if err != nil {
+		return err
+	}
+	apm, err := readAPM(apmPath)
+	if err != nil {
+		return err
+	}
+	if err := addAPMDescriptions(apm, specPath, apmVersion); err != nil {
+		return err
+	}
+	for _, source := range []struct {
+		name, groupBrief, description string
+		fields                        map[string]attribute
+	}{
+		{"ecs", "Elastic Common Schema " + ecsVersion + " fields.", "Fields defined by Elastic Common Schema (ECS) " + ecsVersion + " for describing event data.", ecs},
+		{"apm", "Elastic APM data " + apmVersion + " fields.", "Fields from the Elastic APM data " + apmVersion + " Elasticsearch document model.", apm},
+	} {
+		keys := make([]string, 0, len(source.fields))
+		for key := range source.fields {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		def := definition{FileFormat: "definition/2"}
+		group := attributeGroup{ID: "elastic." + source.name + ".fields", Visibility: "public", Brief: source.groupBrief, Stability: "development"}
+		for _, key := range keys {
+			def.Attributes = append(def.Attributes, source.fields[key])
+			group.Attributes = append(group.Attributes, attributeRef{Ref: key})
+		}
+		def.AttributeGroups = []attributeGroup{group}
+		m := manifest{FileFormat: "definition_manifest/2.0", SchemaURL: strings.TrimRight(base, "/") + "/" + source.name + "/" + version, Description: source.description}
+		if err := writeRegistry(filepath.Join(output, source.name), source.name+".yaml", def, m); err != nil {
+			return err
+		}
+	}
+	otelData, err := os.ReadFile(otelResolved)
+	if err != nil {
+		return fmt.Errorf("read resolved OTel registry: %w", err)
+	}
+	var otel struct {
+		SchemaURL string `yaml:"schema_url"`
+		Catalog   []struct {
+			Key         string `yaml:"key"`
+			Annotations struct {
+				DependencyResolution struct {
+					Exclude bool `yaml:"exclude"`
+				} `yaml:"dependency_resolution"`
+			} `yaml:"annotations"`
+		} `yaml:"attribute_catalog"`
+		Registry struct {
+			Attributes []int `yaml:"attributes"`
+		} `yaml:"registry"`
+	}
+	if err := yaml.Unmarshal(otelData, &otel); err != nil {
+		return fmt.Errorf("parse resolved OTel registry: %w", err)
+	}
+	otelURL := "https://opentelemetry.io/schemas/" + otelVersion
+	if otel.SchemaURL != otelURL || len(otel.Registry.Attributes) == 0 {
+		return fmt.Errorf("resolved OTel registry has unexpected identity or no exported attributes")
+	}
+	group := attributeGroup{ID: "elastic.otel.fields", Visibility: "public", Brief: "OpenTelemetry attributes.", Stability: "development"}
+	seen := map[string]bool{}
+	for _, index := range otel.Registry.Attributes {
+		if index < 0 || index >= len(otel.Catalog) || otel.Catalog[index].Key == "" {
+			return fmt.Errorf("invalid OTel attribute catalog reference %d", index)
+		}
+		key := otel.Catalog[index].Key
+		if otel.Catalog[index].Annotations.DependencyResolution.Exclude {
+			continue
+		}
+		if !seen[key] {
+			group.Attributes = append(group.Attributes, attributeRef{Ref: key})
+			seen[key] = true
+		}
+	}
+	sort.Slice(group.Attributes, func(i, j int) bool { return group.Attributes[i].Ref < group.Attributes[j].Ref })
+	otelWrapper := manifest{FileFormat: "definition_manifest/2.0", SchemaURL: strings.TrimRight(base, "/") + "/otel-export/" + version, Description: "OpenTelemetry " + otelVersion + " attributes exported for use by the combined registry.", Dependencies: []dependency{{SchemaURL: otelURL, RegistryPath: otelPath}}}
+	if err := writeRegistry(filepath.Join(output, "otel-export"), "otel-export.yaml", definition{FileFormat: "definition/2", AttributeGroups: []attributeGroup{group}}, otelWrapper); err != nil {
+		return err
+	}
+	combined := definition{FileFormat: "definition/2", Imports: &registryImports{
+		AttributeGroups: []string{"elastic.ecs.fields", "elastic.apm.fields", "elastic.otel.fields"},
+		Metrics:         []string{"*"}, Spans: []string{"*"}, Events: []string{"*"}, Entities: []string{"*"},
+	}}
+	m := manifest{FileFormat: "definition_manifest/2.0", SchemaURL: strings.TrimRight(base, "/") + "/combined/" + version, Description: fmt.Sprintf("Fields from ECS %s and Elastic APM data %s, combined with OpenTelemetry semantic conventions %s. ECS OpenTelemetry alignment: %s.", ecsVersion, apmVersion, otelVersion, ecsOTelVersion), Dependencies: []dependency{
+		{SchemaURL: strings.TrimRight(base, "/") + "/ecs/" + version, RegistryPath: filepath.Join(output, "ecs")},
+		{SchemaURL: strings.TrimRight(base, "/") + "/apm/" + version, RegistryPath: filepath.Join(output, "apm")},
+		{SchemaURL: strings.TrimRight(base, "/") + "/otel-export/" + version, RegistryPath: filepath.Join(output, "otel-export")},
+		{SchemaURL: "https://opentelemetry.io/schemas/" + otelVersion, RegistryPath: otelPath},
+	}}
+	return writeRegistry(filepath.Join(output, "combined"), "combined.yaml", combined, m)
+}
+
+func writeRegistry(dir, name string, def definition, m manifest) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("create registry directory: %w", err)
+	}
+	for _, file := range []struct {
+		name string
+		data any
+	}{{name, def}, {"manifest.yaml", m}} {
+		data, err := yaml.Marshal(file.data)
+		if err != nil {
+			return fmt.Errorf("encode %s: %w", file.name, err)
+		}
+		if err := writeOutput(filepath.Join(dir, file.name), data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func run(ecsPath, apmPath, apmSpecPath, outPath, registryVersion, ecsVersion, apmVersion, ecsOTelVersion, otelVersion, otelPath, schemaBase string) error {
+	registry, err := registryManifest(registryVersion, ecsVersion, apmVersion, ecsOTelVersion, otelVersion, otelPath, schemaBase)
 	if err != nil {
 		return err
 	}
@@ -106,10 +265,17 @@ func run(ecsPath, apmPath, outPath, ecsVersion, apmVersion, schemaBase, schemaSu
 	if err != nil {
 		return err
 	}
+	if err := addAPMDescriptions(apm, apmSpecPath, apmVersion); err != nil {
+		return err
+	}
 	for key, field := range apm {
 		if existing, ok := fields[key]; ok {
-			// ECS is the authority for shared fields, including their descriptions.
 			existing.Annotations["elastic.apm.type"] = field.Type
+			if source, ok := field.Annotations["elastic.apm.description_source"]; ok {
+				existing.Annotations["elastic.ecs.brief"] = existing.Brief
+				existing.Brief = field.Brief
+				existing.Annotations["elastic.apm.description_source"] = source
+			}
 			fields[key] = existing
 		} else {
 			fields[key] = field
@@ -141,8 +307,91 @@ func run(ecsPath, apmPath, outPath, ecsVersion, apmVersion, schemaBase, schemaSu
 	if err := writeOutput(filepath.Join(filepath.Dir(outPath), "manifest.yaml"), manifestData); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "generated %d attributes (%d from APM model), registry %s+apm%s\n", len(fields), len(apm), ecsVersion, apmVersion)
+	fmt.Fprintf(os.Stderr, "generated %d attributes (%d from APM model), registry %s\n", len(fields), len(apm), registryVersion)
 	return nil
+}
+
+type intakeProperty struct {
+	Description string                    `json:"description"`
+	Properties  map[string]intakeProperty `json:"properties"`
+}
+
+// These roots correspond to decoder mappings; unrelated intake paths may be transformed.
+func addAPMDescriptions(fields map[string]attribute, specDir, apmVersion string) error {
+	specs := []struct {
+		name string
+		root []string
+		dest string
+	}{
+		{"transaction", nil, "transaction"},
+		{"span", nil, "span"},
+		{"span", []string{"context", "db"}, "span.db"},
+		{"span", []string{"context", "destination", "service"}, "span.destination.service"},
+		{"span", []string{"context", "message"}, "span.message"},
+		{"transaction", []string{"context", "message"}, "transaction.message"},
+		{"error", nil, "error"},
+		{"metadata", []string{"cloud"}, "cloud"},
+		{"metadata", []string{"service"}, "service"},
+		{"metadata", []string{"service", "agent"}, "agent"},
+		{"metadata", []string{"process"}, "process"},
+		{"metadata", []string{"network"}, "network"},
+		{"metadata", []string{"user"}, "user"},
+		{"metricset", []string{"span"}, "span"},
+		{"metricset", []string{"transaction"}, "transaction"},
+	}
+	schemas := make(map[string]intakeProperty)
+	for _, spec := range specs {
+		schema, loaded := schemas[spec.name]
+		if !loaded {
+			path := filepath.Join(specDir, spec.name+".json")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return fmt.Errorf("read APM intake schema %s: %w", path, err)
+			}
+			if err := json.Unmarshal(data, &schema); err != nil {
+				return fmt.Errorf("parse APM intake schema %s: %w", path, err)
+			}
+			if schema.Properties == nil {
+				return fmt.Errorf("APM intake schema %s has no properties", path)
+			}
+			schemas[spec.name] = schema
+		}
+		pointer := ""
+		for _, name := range spec.root {
+			var ok bool
+			schema, ok = schema.Properties[name]
+			if !ok {
+				return fmt.Errorf("APM intake schema %s.json has no property %q", spec.name, strings.Join(spec.root, "."))
+			}
+			pointer += "/properties/" + name
+		}
+		applyAPMDescriptions(fields, schema, spec.dest, spec.name+".json", pointer, apmVersion)
+	}
+	return nil
+}
+
+func applyAPMDescriptions(fields map[string]attribute, schema intakeProperty, prefix, filename, pointer, apmVersion string) {
+	keys := make([]string, 0, len(schema.Properties))
+	for key := range schema.Properties {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, name := range keys {
+		if pointer == "" && name == "context" {
+			continue
+		}
+		property := schema.Properties[name]
+		key := prefix + "." + name
+		source := pointer + "/properties/" + strings.ReplaceAll(strings.ReplaceAll(name, "~", "~0"), "/", "~1")
+		if field, ok := fields[key]; ok && strings.TrimSpace(property.Description) != "" {
+			if _, described := field.Annotations["elastic.apm.description_source"]; !described {
+				field.Brief = strings.TrimSpace(property.Description)
+				field.Annotations["elastic.apm.description_source"] = "https://github.com/elastic/apm-data/blob/v" + apmVersion + "/input/elasticapm/docs/spec/v2/" + filename + "#" + source
+				fields[key] = field
+			}
+		}
+		applyAPMDescriptions(fields, property, key, filename, source, apmVersion)
+	}
 }
 
 func writeOutput(path string, data []byte) error {
@@ -178,6 +427,9 @@ func readECS(data []byte) (map[string]attribute, error) {
 	}
 	result := make(map[string]attribute, len(input))
 	for key, f := range input {
+		if excludedDocumentField(key) {
+			continue
+		}
 		typ, err := ecsType(f.Type)
 		if err != nil {
 			return nil, fmt.Errorf("ECS field %q: %w", key, err)
@@ -195,12 +447,20 @@ func readECS(data []byte) (map[string]attribute, error) {
 		if brief == "" {
 			return nil, fmt.Errorf("ECS field %q has no description", key)
 		}
+		annotations := map[string]any{"elastic.source": "ecs", "elastic.ecs.type": f.Type}
+		if len(f.OTel) > 0 {
+			annotations["elastic.ecs.otel"] = f.OTel
+		}
 		result[key] = attribute{
 			Key: key, Type: typ, Brief: brief, Note: strings.TrimSpace(f.Description),
-			Stability: "development", Annotations: map[string]string{"elastic.source": "ecs", "elastic.ecs.type": f.Type},
+			Stability: "development", Annotations: annotations,
 		}
 	}
 	return result, nil
+}
+
+func excludedDocumentField(key string) bool {
+	return key == "@timestamp" || key == "_doc_count"
 }
 
 func ecsType(typ string) (string, error) {
@@ -327,6 +587,9 @@ func (m *apmModel) walk(prefix string, expr ast.Expr, stack map[string]bool) err
 			if prefix != "" {
 				key = prefix + "." + name
 			}
+			if excludedDocumentField(key) {
+				continue
+			}
 			if err := m.walk(key, field.Type, stack); err != nil {
 				return err
 			}
@@ -362,7 +625,7 @@ func (m *apmModel) add(key, typ string) error {
 	}
 	m.fields[key] = attribute{
 		Key: key, Type: typ, Brief: "Elastic APM document field " + key + ".",
-		Stability: "development", Annotations: map[string]string{"elastic.source": "apm-data"},
+		Stability: "development", Annotations: map[string]any{"elastic.source": "apm-data"},
 	}
 	return nil
 }

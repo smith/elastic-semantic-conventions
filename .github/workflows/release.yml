@@ -9,68 +9,153 @@ permissions:
   contents: read
 
 concurrency:
-  group: schema-release
+  group: pages-deployment
   cancel-in-progress: false
 
 jobs:
-  release:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+  candidate:
+    if: github.event_name == 'schedule' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: open-telemetry/weaver/.github/actions/setup-weaver@b53b64a67a6e6f452046471ccfc117d8f6db416b # v0.29.0
+        with:
+          version: 0.29.0
       - name: Discover upstream tags
         id: versions
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/discover.sh
+      - name: Set schema URL base
+        run: echo "SCHEMA_BASE=https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/schemas" >> "$GITHUB_ENV"
+      - name: Build candidate
+        env:
+          ECS_VERSION: ${{ steps.versions.outputs.ecs_version }}
+          ECS_REV: ${{ steps.versions.outputs.ecs_sha }}
+          APM_VERSION: ${{ steps.versions.outputs.apm_version }}
+          APM_REV: ${{ steps.versions.outputs.apm_sha }}
+        run: |
+          make generate
+          make docs
+          printf 'ECS: %s\nECS commit: %s\nECS OTel alignment: %s\nAPM data: %s\nAPM commit: %s\n' \
+            "$ECS_VERSION" "$ECS_REV" "$(cat "build/inputs/ecs-$ECS_REV/otel-semconv-version")" "$APM_VERSION" "$APM_REV" > build/candidate-provenance.txt
+          make -s source-versions >> build/candidate-provenance.txt
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: schema-candidate
+          path: |
+            build/registries/
+            build/packages/
+            build/otel-package/
+            build/docs/
+            build/candidate-provenance.txt
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select reviewed source pins
+        id: versions
+        run: make -s source-versions >> "$GITHUB_OUTPUT"
       - name: Inspect existing release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_TAG: ${{ steps.versions.outputs.tag }}
+          TARGET_TAG: ${{ steps.versions.outputs.registry_version }}
           ECS_SHA: ${{ steps.versions.outputs.ecs_sha }}
           APM_SHA: ${{ steps.versions.outputs.apm_sha }}
+          OTEL_SHA: ${{ steps.versions.outputs.otel_sha }}
         run: bash .github/scripts/inspect-release.sh
       - name: Check out release commit
         if: steps.release.outputs.state != 'published'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.release.outputs.ref }}
           persist-credentials: false
       - if: steps.release.outputs.state != 'published'
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - if: steps.release.outputs.state != 'published'
         uses: open-telemetry/weaver/.github/actions/setup-weaver@b53b64a67a6e6f452046471ccfc117d8f6db416b # v0.29.0
         with:
           version: 0.29.0
+      - name: Set schema URL base
+        run: echo "SCHEMA_BASE=https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/schemas" >> "$GITHUB_ENV"
       - name: Test and build schemas
         if: steps.release.outputs.state != 'published'
         env:
+          REGISTRY_VERSION: ${{ steps.versions.outputs.registry_version }}
           ECS_VERSION: ${{ steps.versions.outputs.ecs_version }}
           ECS_REV: ${{ steps.versions.outputs.ecs_sha }}
           APM_VERSION: ${{ steps.versions.outputs.apm_version }}
           APM_REV: ${{ steps.versions.outputs.apm_sha }}
-          SCHEMA_BASE: https://github.com/${{ github.repository }}/releases/download
-          SCHEMA_SUFFIX: /resolved.yaml
+          OTEL_VERSION: ${{ steps.versions.outputs.otel_version }}
+          OTEL_REV: ${{ steps.versions.outputs.otel_sha }}
         run: |
           go test ./...
           make generate
+          make docs
           mkdir -p build/release-assets
-          cp build/registry/manifest.yaml build/release-assets/definition-manifest.yaml
+          for registry in ecs apm combined otel-export; do
+            cp "build/registries/$registry/$registry.yaml" "build/release-assets/$registry.yaml"
+            cp "build/registries/$registry/manifest.yaml" "build/release-assets/$registry-definition-manifest.yaml"
+            cp "build/packages/$registry/manifest.yaml" "build/release-assets/$registry-manifest.yaml"
+            cp "build/packages/$registry/resolved.yaml" "build/release-assets/$registry-resolved.yaml"
+            cp "build/docs/$registry/index.html" "build/release-assets/$registry-docs.html"
+          done
+          sed -i "s|registry_path: build/registries/ecs|registry_path: https://github.com/$GITHUB_REPOSITORY/releases/download/$REGISTRY_VERSION/ecs-manifest.yaml|; s|registry_path: build/registries/apm|registry_path: https://github.com/$GITHUB_REPOSITORY/releases/download/$REGISTRY_VERSION/apm-manifest.yaml|; s|registry_path: build/registries/otel-export|registry_path: https://github.com/$GITHUB_REPOSITORY/releases/download/$REGISTRY_VERSION/otel-export-manifest.yaml|" build/release-assets/combined-definition-manifest.yaml
+          cp build/otel-package/resolved.yaml build/release-assets/otel-resolved.yaml
+          sed 's|resolved_registry_uri: resolved.yaml|resolved_registry_uri: otel-resolved.yaml|' build/otel-package/manifest.yaml > build/release-assets/otel-manifest.yaml
+          echo "ecs_otel_version=$(sed 's/^v//' "build/inputs/ecs-$ECS_REV/otel-semconv-version" | tr -d '\r\n')" >> "$GITHUB_OUTPUT"
+        id: build
       - name: Publish release
         if: steps.release.outputs.state != 'published'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_STATE: ${{ steps.release.outputs.state }}
-          TARGET_TAG: ${{ steps.versions.outputs.tag }}
+          TARGET_TAG: ${{ steps.versions.outputs.registry_version }}
           ECS_VERSION: ${{ steps.versions.outputs.ecs_version }}
           ECS_SHA: ${{ steps.versions.outputs.ecs_sha }}
+          ECS_OTEL_VERSION: ${{ steps.build.outputs.ecs_otel_version }}
           APM_VERSION: ${{ steps.versions.outputs.apm_version }}
           APM_SHA: ${{ steps.versions.outputs.apm_sha }}
+          OTEL_VERSION: ${{ steps.versions.outputs.otel_version }}
+          OTEL_SHA: ${{ steps.versions.outputs.otel_sha }}
         run: bash .github/scripts/publish-release.sh
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+      - name: Stage all published versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ steps.versions.outputs.registry_version }}
+        run: bash .github/scripts/stage-pages.sh
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: build/pages
+
+  pages:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
