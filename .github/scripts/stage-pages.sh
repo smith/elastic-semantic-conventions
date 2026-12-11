@@ -75,7 +75,7 @@ while IFS= read -r version; do
       ecs) title="Elastic Common Schema"; description="ECS fields and definitions." ;;
       apm) title="Elastic APM"; description="Elastic APM document fields." ;;
       combined) title="Combined registry"; description="ECS, APM, and OpenTelemetry together." ;;
-      otel-export) title="OpenTelemetry attributes"; description="OpenTelemetry attributes used by the combined registry." ;;
+      otel-export) title="OpenTelemetry"; description="OpenTelemetry attributes and signals used by the combined registry." ;;
     esac
     printf '<article class="registry-card"><h3>%s</h3><p>%s</p><div class="card-links"><a href="docs/%s/%s/">View reference &rarr;</a>' \
       "$title" "$description" "$version" "$registry" >> "$site/index.html"

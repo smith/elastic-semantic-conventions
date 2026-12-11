@@ -1,6 +1,6 @@
 {% set registry = params.registry | default("registry") %}
 {% set version = params.version | default("") %}
-{% set names = {"ecs": "Elastic Common Schema", "apm": "Elastic APM", "combined": "Combined registry", "otel-export": "OpenTelemetry attributes"} %}
+{% set names = {"ecs": "Elastic Common Schema", "apm": "Elastic APM", "combined": "Combined registry", "otel-export": "OpenTelemetry"} %}
 {% set title = names[registry] | default("Semantic convention registry") %}
 {% macro external_link(url, label) -%}
   <a href="{{ url | e }}" target="_blank" rel="external noopener noreferrer">{{ label | e }}<span class="external-icon" aria-hidden="true">↗</span><span class="visually-hidden"> (opens in a new tab)</span></a>
@@ -95,7 +95,7 @@
         <a class="nav-link{% if registry == "combined" %} active{% endif %}" href="../combined/"{% if registry == "combined" %} aria-current="page"{% endif %}>Combined registry</a>
         <a class="nav-link{% if registry == "ecs" %} active{% endif %}" href="../ecs/"{% if registry == "ecs" %} aria-current="page"{% endif %}>Elastic Common Schema</a>
         <a class="nav-link{% if registry == "apm" %} active{% endif %}" href="../apm/"{% if registry == "apm" %} aria-current="page"{% endif %}>Elastic APM</a>
-        <a class="nav-link{% if registry == "otel-export" %} active{% endif %}" href="../otel-export/"{% if registry == "otel-export" %} aria-current="page"{% endif %}>OpenTelemetry attributes</a>
+        <a class="nav-link{% if registry == "otel-export" %} active{% endif %}" href="../otel-export/"{% if registry == "otel-export" %} aria-current="page"{% endif %}>OpenTelemetry</a>
         <p class="nav-heading">On this page</p>
         <a class="nav-link" href="#attributes">Attributes</a>
         <a class="nav-link" href="#groups">Attribute groups</a>
@@ -123,7 +123,10 @@
 {% if not ctx.registry.attributes %}
 {% for group in ctx.registry.attribute_groups %}
 {% for attr in group.attributes %}
+{% set source = (attr.annotations | default({}))["elastic.source"] | default("OpenTelemetry") %}
+{% if source != "ecs" or (attr.annotations | default({}))["elastic.ecs.field_set"] | default(group.id) == group.id %}
 {{ attribute_row(attr) }}
+{% endif %}
 {% endfor %}
 {% endfor %}
 {% endif %}

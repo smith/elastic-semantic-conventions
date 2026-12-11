@@ -16,9 +16,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestECSFieldSetsRequireCoverage(t *testing.T) {
+	fields := map[string]attribute{"agent.type": {Key: "agent.type"}}
+	for _, input := range []string{
+		"{}",
+		"agent:\n  short: Agent fields.\n  fields:\n    agent.id: {}\n",
+	} {
+		if _, err := readECSFieldSets([]byte(input), fields); err == nil {
+			t.Errorf("expected error for incomplete field sets: %s", input)
+		}
+	}
+}
+
 func TestGenerateAndPackage(t *testing.T) {
 	dir := t.TempDir()
 	ecs := filepath.Join(dir, "ecs.yml")
+	ecsFieldSets := filepath.Join(dir, "ecs-nested.yml")
 	apm := filepath.Join(dir, "apm")
 	apmSpec := filepath.Join(dir, "apm-spec")
 	registry := filepath.Join(dir, "registry")
@@ -54,6 +67,13 @@ attributes:
     type: int
     brief: An intentionally conflicting OTel field.
     stability: development
+attribute_groups:
+  - id: client
+    visibility: public
+    brief: OpenTelemetry client group.
+    stability: development
+    attributes:
+      - ref: otel.example
 spans:
   - type: otel.example
     kind: internal
@@ -99,9 +119,42 @@ host.ip:
     - relation: otlp
       otlp_field: time_unix_nano
     - relation: na
+client.geo.name:
+  type: keyword
+  short: Client location.
 span.id:
   type: keyword
   short: The ECS span ID.
+`)
+	write(ecsFieldSets, `
+base:
+  short: Root fields.
+  fields:
+    "@timestamp": {}
+    _doc_count: {}
+host:
+  short: Host fields.
+  description: Fields describing a host.
+  fields:
+    host.ip: {}
+    nonexported.field: {}
+client:
+  short: Client fields.
+  fields:
+    client.geo.name: {}
+geo:
+  short: Geographic fields.
+  prefix: "geo."
+  reusable:
+    expected:
+      - full: client.geo
+  fields:
+    geo.name: {}
+span:
+  short: Span fields.
+  fields:
+    span.id: {}
+    host.ip: {}
 `)
 	write(filepath.Join(apm, "document.go"), `package modeljson
 type Document struct {
@@ -225,8 +278,27 @@ type Link struct { ID string `+"`json:\"id,omitempty\"`"+` }
 	config := filepath.Join(dir, "weaver.toml")
 	write(config, fmt.Sprintf("[resolve.schema_url_overrides]\n\"https://opentelemetry.io/schemas/1.45.0\" = %q\n", otelPackage))
 	split := filepath.Join(dir, "registries")
-	if err := generateRegistries(ecs, apm, apmSpec, filepath.Join(otelPackage, "resolved.yaml"), split, "0.1.0", "9.6.0", "1.23.0", "1.44.0", "1.45.0", otel, "https://github.com/o/r/schemas"); err != nil {
+	if err := generateRegistries(ecs, ecsFieldSets, apm, apmSpec, filepath.Join(otelPackage, "resolved.yaml"), split, "0.1.0", "9.6.0", "1.23.0", "1.44.0", "1.45.0", otel, "https://github.com/o/r/schemas"); err != nil {
 		t.Fatal(err)
+	}
+	ecsDefinition, err := os.ReadFile(filepath.Join(split, "ecs", "ecs.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ecsRegistry definition
+	if err := yaml.Unmarshal(ecsDefinition, &ecsRegistry); err != nil {
+		t.Fatal(err)
+	}
+	if len(ecsRegistry.AttributeGroups) != 4 ||
+		ecsRegistry.AttributeGroups[0].ID != "client" ||
+		ecsRegistry.AttributeGroups[1].ID != "geo" ||
+		!reflect.DeepEqual(ecsRegistry.AttributeGroups[1].Attributes, []attributeRef{{Ref: "client.geo.name"}}) ||
+		ecsRegistry.AttributeGroups[2].ID != "host" ||
+		ecsRegistry.AttributeGroups[2].Note != "Fields describing a host." ||
+		!reflect.DeepEqual(ecsRegistry.AttributeGroups[2].Attributes, []attributeRef{{Ref: "host.ip"}}) ||
+		ecsRegistry.AttributeGroups[3].ID != "span" ||
+		!reflect.DeepEqual(ecsRegistry.AttributeGroups[3].Attributes, []attributeRef{{Ref: "host.ip"}, {Ref: "span.id"}}) {
+		t.Fatalf("unexpected ECS field-set groups: %+v", ecsRegistry.AttributeGroups)
 	}
 	for _, name := range []string{"ecs", "apm", "otel-export"} {
 		pkgPath := filepath.Join(dir, name+"-package")
@@ -263,15 +335,30 @@ type Link struct { ID string `+"`json:\"id,omitempty\"`"+` }
 		Catalog      []attribute `yaml:"attribute_catalog"`
 		Registry     struct {
 			AttributeGroups []struct {
-				ID string `yaml:"id"`
+				ID    string `yaml:"id"`
+				Brief string `yaml:"brief"`
 			} `yaml:"attribute_groups"`
+			Spans    []any `yaml:"spans"`
+			Entities []any `yaml:"entities"`
 		} `yaml:"registry"`
 	}
 	if err := yaml.Unmarshal(splitData, &combined); err != nil {
 		t.Fatal(err)
 	}
-	if len(combined.Dependencies) != 4 || len(combined.Registry.AttributeGroups) != 3 {
+	if len(combined.Dependencies) != 4 || len(combined.Registry.AttributeGroups) != 6 {
 		t.Fatalf("combined registry missing source dependencies or groups: %+v", combined)
+	}
+	foundClient := false
+	for _, group := range combined.Registry.AttributeGroups {
+		if group.ID == "client" && group.Brief == "Client fields." {
+			foundClient = true
+		}
+	}
+	if !foundClient {
+		t.Fatal("combined registry missing ECS client field set or imported conflicting OpenTelemetry group")
+	}
+	if len(combined.Registry.Spans) != 1 || len(combined.Registry.Entities) != 1 {
+		t.Fatal("combined registry missing OpenTelemetry signals")
 	}
 	sourceTypes := map[string]bool{}
 	otelPresent := false
@@ -402,6 +489,9 @@ type Link struct { ID string `+"`json:\"id,omitempty\"`"+` }
 	docHTML, err = os.ReadFile(filepath.Join(docs, "index.html"))
 	if err != nil || !strings.Contains(string(docHTML), "<code>transaction.name</code>") {
 		t.Fatalf("combined documentation missing imported APM field: %v", err)
+	}
+	if count := strings.Count(string(docHTML), `id="field-ecs-client.geo.name"`); count != 1 {
+		t.Fatalf("reused ECS field appears %d times in combined attribute table, want 1", count)
 	}
 	decodedHTML := html.UnescapeString(string(docHTML))
 	for _, want := range []string{

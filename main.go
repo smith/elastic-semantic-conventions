@@ -27,6 +27,18 @@ type ecsField struct {
 	OTel        []map[string]any `yaml:"otel"`
 }
 
+type ecsFieldSet struct {
+	Short       string              `yaml:"short"`
+	Description string              `yaml:"description"`
+	Prefix      string              `yaml:"prefix"`
+	Fields      map[string]ecsField `yaml:"fields"`
+	Reusable    struct {
+		Expected []struct {
+			Full string `yaml:"full"`
+		} `yaml:"expected"`
+	} `yaml:"reusable"`
+}
+
 type attribute struct {
 	Key         string         `yaml:"key"`
 	Type        string         `yaml:"type"`
@@ -51,6 +63,7 @@ type attributeGroup struct {
 	ID         string         `yaml:"id"`
 	Visibility string         `yaml:"visibility"`
 	Brief      string         `yaml:"brief"`
+	Note       string         `yaml:"note,omitempty"`
 	Stability  string         `yaml:"stability"`
 	Attributes []attributeRef `yaml:"attributes"`
 }
@@ -101,7 +114,15 @@ func registryManifest(registryVersion, ecsVersion, apmVersion, ecsOTelVersion, o
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "lookup" {
+		if err := runLookupCommand(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	ecs := flag.String("ecs", "", "path to ECS ecs_flat.yml")
+	ecsFieldSets := flag.String("ecs-field-sets", "", "path to ECS ecs_nested.yml")
 	apm := flag.String("apm", "", "path to apm-data model/modeljson/internal")
 	apmSpec := flag.String("apm-spec", "", "path to apm-data input/elasticapm/docs/spec/v2")
 	ecsVersion := flag.String("ecs-version", "", "ECS release version (MAJOR.MINOR.PATCH)")
@@ -114,26 +135,34 @@ func main() {
 	splitOut := flag.String("registries-out", "", "directory for separate ECS, APM and combined registries")
 	otelResolved := flag.String("otel-resolved", "", "resolved OTel dependency schema")
 	flag.Parse()
-	if *ecs == "" || *apm == "" || *apmSpec == "" || *ecsVersion == "" || *apmVersion == "" || *registryVersion == "" || *ecsOTelVersion == "" || *otelVersion == "" || *otelPath == "" || *splitOut == "" || *otelResolved == "" || flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "usage: generator -ecs ecs_flat.yml -apm model/modeljson/internal -apm-spec input/elasticapm/docs/spec/v2 -ecs-version VERSION -apm-version VERSION -registry-version VERSION -ecs-otel-version VERSION -otel-version VERSION -otel-registry PATH -otel-resolved FILE -registries-out DIR")
+	if *ecs == "" || *ecsFieldSets == "" || *apm == "" || *apmSpec == "" || *ecsVersion == "" || *apmVersion == "" || *registryVersion == "" || *ecsOTelVersion == "" || *otelVersion == "" || *otelPath == "" || *splitOut == "" || *otelResolved == "" || flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: generator -ecs ecs_flat.yml -ecs-field-sets ecs_nested.yml -apm model/modeljson/internal -apm-spec input/elasticapm/docs/spec/v2 -ecs-version VERSION -apm-version VERSION -registry-version VERSION -ecs-otel-version VERSION -otel-version VERSION -otel-registry PATH -otel-resolved FILE -registries-out DIR")
 		os.Exit(2)
 	}
 	if _, err := registryManifest(*registryVersion, *ecsVersion, *apmVersion, *ecsOTelVersion, *otelVersion, *otelPath, *schemaBase); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if err := generateRegistries(*ecs, *apm, *apmSpec, *otelResolved, *splitOut, *registryVersion, *ecsVersion, *apmVersion, *ecsOTelVersion, *otelVersion, *otelPath, *schemaBase); err != nil {
+	if err := generateRegistries(*ecs, *ecsFieldSets, *apm, *apmSpec, *otelResolved, *splitOut, *registryVersion, *ecsVersion, *apmVersion, *ecsOTelVersion, *otelVersion, *otelPath, *schemaBase); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func generateRegistries(ecsPath, apmPath, specPath, otelResolved, output, version, ecsVersion, apmVersion, ecsOTelVersion, otelVersion, otelPath, base string) error {
+func generateRegistries(ecsPath, ecsFieldSetsPath, apmPath, specPath, otelResolved, output, version, ecsVersion, apmVersion, ecsOTelVersion, otelVersion, otelPath, base string) error {
 	data, err := os.ReadFile(ecsPath)
 	if err != nil {
 		return fmt.Errorf("read ECS: %w", err)
 	}
 	ecs, err := readECS(data)
+	if err != nil {
+		return err
+	}
+	fieldSetData, err := os.ReadFile(ecsFieldSetsPath)
+	if err != nil {
+		return fmt.Errorf("read ECS field sets: %w", err)
+	}
+	ecsGroups, err := readECSFieldSets(fieldSetData, ecs)
 	if err != nil {
 		return err
 	}
@@ -157,12 +186,18 @@ func generateRegistries(ecsPath, apmPath, specPath, otelResolved, output, versio
 		}
 		sort.Strings(keys)
 		def := definition{FileFormat: "definition/2"}
-		group := attributeGroup{ID: "elastic." + source.name + ".fields", Visibility: "public", Brief: source.groupBrief, Stability: "development"}
 		for _, key := range keys {
 			def.Attributes = append(def.Attributes, source.fields[key])
-			group.Attributes = append(group.Attributes, attributeRef{Ref: key})
 		}
-		def.AttributeGroups = []attributeGroup{group}
+		if source.name == "ecs" {
+			def.AttributeGroups = ecsGroups
+		} else {
+			group := attributeGroup{ID: "elastic.apm.fields", Visibility: "public", Brief: source.groupBrief, Stability: "development"}
+			for _, key := range keys {
+				group.Attributes = append(group.Attributes, attributeRef{Ref: key})
+			}
+			def.AttributeGroups = []attributeGroup{group}
+		}
 		m := manifest{FileFormat: "definition_manifest/2.0", SchemaURL: strings.TrimRight(base, "/") + "/" + source.name + "/" + version, Description: source.description}
 		if err := writeRegistry(filepath.Join(output, source.name), source.name+".yaml", def, m); err != nil {
 			return err
@@ -209,21 +244,106 @@ func generateRegistries(ecsPath, apmPath, specPath, otelResolved, output, versio
 		}
 	}
 	sort.Slice(group.Attributes, func(i, j int) bool { return group.Attributes[i].Ref < group.Attributes[j].Ref })
-	otelWrapper := manifest{FileFormat: "definition_manifest/2.0", SchemaURL: strings.TrimRight(base, "/") + "/otel-export/" + version, Description: "OpenTelemetry " + otelVersion + " attributes exported for use by the combined registry.", Dependencies: []dependency{{SchemaURL: otelURL, RegistryPath: otelPath}}}
-	if err := writeRegistry(filepath.Join(output, "otel-export"), "otel-export.yaml", definition{FileFormat: "definition/2", AttributeGroups: []attributeGroup{group}}, otelWrapper); err != nil {
+	otelWrapper := manifest{FileFormat: "definition_manifest/2.0", SchemaURL: strings.TrimRight(base, "/") + "/otel-export/" + version, Description: "OpenTelemetry " + otelVersion + " attributes and signals exported for use by the combined registry.", Dependencies: []dependency{{SchemaURL: otelURL, RegistryPath: otelPath}}}
+	otelDef := definition{FileFormat: "definition/2", AttributeGroups: []attributeGroup{group}, Imports: &registryImports{
+		Metrics: []string{"*"}, Spans: []string{"*"}, Events: []string{"*"}, Entities: []string{"*"},
+	}}
+	if err := writeRegistry(filepath.Join(output, "otel-export"), "otel-export.yaml", otelDef, otelWrapper); err != nil {
 		return err
 	}
+	groupImports := make([]string, 0, len(ecsGroups)+2)
+	for _, group := range ecsGroups {
+		groupImports = append(groupImports, group.ID)
+	}
+	groupImports = append(groupImports, "elastic.apm.fields", "elastic.otel.fields")
 	combined := definition{FileFormat: "definition/2", Imports: &registryImports{
-		AttributeGroups: []string{"elastic.ecs.fields", "elastic.apm.fields", "elastic.otel.fields"},
+		AttributeGroups: groupImports,
 		Metrics:         []string{"*"}, Spans: []string{"*"}, Events: []string{"*"}, Entities: []string{"*"},
 	}}
 	m := manifest{FileFormat: "definition_manifest/2.0", SchemaURL: strings.TrimRight(base, "/") + "/combined/" + version, Description: fmt.Sprintf("Fields from ECS %s and Elastic APM data %s, combined with OpenTelemetry semantic conventions %s. ECS OpenTelemetry alignment: %s.", ecsVersion, apmVersion, otelVersion, ecsOTelVersion), Dependencies: []dependency{
 		{SchemaURL: strings.TrimRight(base, "/") + "/ecs/" + version, RegistryPath: filepath.Join(output, "ecs")},
 		{SchemaURL: strings.TrimRight(base, "/") + "/apm/" + version, RegistryPath: filepath.Join(output, "apm")},
 		{SchemaURL: strings.TrimRight(base, "/") + "/otel-export/" + version, RegistryPath: filepath.Join(output, "otel-export")},
-		{SchemaURL: "https://opentelemetry.io/schemas/" + otelVersion, RegistryPath: otelPath},
 	}}
 	return writeRegistry(filepath.Join(output, "combined"), "combined.yaml", combined, m)
+}
+
+func readECSFieldSets(data []byte, fields map[string]attribute) ([]attributeGroup, error) {
+	var fieldSets map[string]ecsFieldSet
+	if err := yaml.Unmarshal(data, &fieldSets); err != nil {
+		return nil, fmt.Errorf("parse ECS field sets: %w", err)
+	}
+	if len(fieldSets) == 0 {
+		return nil, fmt.Errorf("ECS input has no field sets")
+	}
+	names := make([]string, 0, len(fieldSets))
+	for name := range fieldSets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	owners := make(map[string]string, len(fields))
+	for _, name := range names {
+		for key := range fieldSets[name].Fields {
+			if _, ok := fields[key]; ok {
+				if _, exists := owners[key]; !exists {
+					owners[key] = name
+				}
+			}
+		}
+	}
+	covered := make(map[string]bool, len(fields))
+	var groups []attributeGroup
+	for _, name := range names {
+		set := fieldSets[name]
+		brief := strings.TrimSpace(set.Short)
+		if brief == "" {
+			brief = strings.TrimSpace(set.Description)
+		}
+		if brief == "" {
+			return nil, fmt.Errorf("ECS field set %q has no description", name)
+		}
+		group := attributeGroup{ID: name, Visibility: "public", Brief: brief, Note: strings.TrimSpace(set.Description), Stability: "development"}
+		members := make(map[string]bool)
+		for key := range set.Fields {
+			if _, ok := fields[key]; ok {
+				members[key] = true
+			}
+			if set.Prefix != "" && strings.HasPrefix(key, set.Prefix) {
+				for _, reuse := range set.Reusable.Expected {
+					reusedKey := reuse.Full + "." + strings.TrimPrefix(key, set.Prefix)
+					if _, ok := fields[reusedKey]; ok {
+						members[reusedKey] = true
+					}
+				}
+			}
+		}
+		keys := make([]string, 0, len(members))
+		for key := range members {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			group.Attributes = append(group.Attributes, attributeRef{Ref: key})
+			covered[key] = true
+			if _, ok := owners[key]; !ok {
+				owners[key] = group.ID
+			}
+		}
+		if len(group.Attributes) > 0 {
+			groups = append(groups, group)
+		}
+	}
+	for key, field := range fields {
+		if !covered[key] {
+			return nil, fmt.Errorf("ECS field %q is not in any field set", key)
+		}
+		if field.Annotations == nil {
+			field.Annotations = make(map[string]any)
+		}
+		field.Annotations["elastic.ecs.field_set"] = owners[key]
+		fields[key] = field
+	}
+	return groups, nil
 }
 
 func writeRegistry(dir, name string, def definition, m manifest) error {

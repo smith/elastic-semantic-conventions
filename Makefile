@@ -10,18 +10,24 @@ OTEL_REV ?= fb30ca17193b551473b1f43c315482918ab6987c
 SCHEMA_BASE ?= https://smith.github.io/elastic-semantic-conventions/schemas
 INPUTS := build/inputs
 ECS_FILE := $(INPUTS)/ecs-$(ECS_REV)/ecs_flat.yml
+ECS_FIELD_SETS := $(INPUTS)/ecs-$(ECS_REV)/ecs_nested.yml
 ECS_OTEL_FILE := $(INPUTS)/ecs-$(ECS_REV)/otel-semconv-version
 APM_DIR := $(INPUTS)/apm-data-$(APM_REV)
 APM_SPEC_DIR := $(APM_DIR)/input/elasticapm/docs/spec/v2
 OTEL_DIR := $(INPUTS)/semantic-conventions-$(OTEL_REV)/model
 OTEL_REMOTE := https://github.com/open-telemetry/semantic-conventions.git@$(OTEL_REV)[model]
 
-.PHONY: all generate docs check test source-versions
+.PHONY: all generate docs check test source-versions lookup-table
 all: generate
 
 $(ECS_FILE):
 	mkdir -p $(dir $@)
 	curl --fail --location --retry 2 -o $@.tmp https://raw.githubusercontent.com/elastic/ecs/$(ECS_REV)/generated/ecs/ecs_flat.yml
+	mv $@.tmp $@
+
+$(ECS_FIELD_SETS):
+	mkdir -p $(dir $@)
+	curl --fail --location --retry 2 -o $@.tmp https://raw.githubusercontent.com/elastic/ecs/$(ECS_REV)/generated/ecs/ecs_nested.yml
 	mv $@.tmp $@
 
 $(ECS_OTEL_FILE):
@@ -41,10 +47,10 @@ $(APM_DIR)/model/modeljson/internal/document.go:
 	tar -xzf $(INPUTS)/apm-data.tar.gz.tmp -C $(INPUTS)
 	rm $(INPUTS)/apm-data.tar.gz.tmp
 
-generate: $(ECS_FILE) $(ECS_OTEL_FILE) $(APM_DIR)/model/modeljson/internal/document.go $(OTEL_DIR)/manifest.yaml
+generate: $(ECS_FILE) $(ECS_FIELD_SETS) $(ECS_OTEL_FILE) $(APM_DIR)/model/modeljson/internal/document.go $(OTEL_DIR)/manifest.yaml
 	weaver registry package --v2 -r $(OTEL_DIR) -o build/otel-package --resolved-registry-uri resolved.yaml
 	@actual=$$(sed 's/^v//' $(ECS_OTEL_FILE) | tr -d '\r\n'); \
-	go run . -ecs $(ECS_FILE) -apm $(APM_DIR)/model/modeljson/internal -apm-spec $(APM_SPEC_DIR) -registry-version $(REGISTRY_VERSION) -ecs-version $(ECS_VERSION) -apm-version $(APM_VERSION) -ecs-otel-version "$$actual" -otel-version $(OTEL_VERSION) -otel-registry '$(OTEL_REMOTE)' -otel-resolved build/otel-package/resolved.yaml -schema-base "$(SCHEMA_BASE)" -registries-out build/registries
+	go run . -ecs $(ECS_FILE) -ecs-field-sets $(ECS_FIELD_SETS) -apm $(APM_DIR)/model/modeljson/internal -apm-spec $(APM_SPEC_DIR) -registry-version $(REGISTRY_VERSION) -ecs-version $(ECS_VERSION) -apm-version $(APM_VERSION) -ecs-otel-version "$$actual" -otel-version $(OTEL_VERSION) -otel-registry '$(OTEL_REMOTE)' -otel-resolved build/otel-package/resolved.yaml -schema-base "$(SCHEMA_BASE)" -registries-out build/registries
 	weaver registry package --v2 -r build/registries/ecs -o build/packages/ecs --resolved-registry-uri ecs-resolved.yaml
 	weaver registry package --v2 -r build/registries/apm -o build/packages/apm --resolved-registry-uri apm-resolved.yaml
 	cp build/packages/ecs/resolved.yaml build/packages/ecs/ecs-resolved.yaml
@@ -65,6 +71,9 @@ docs:
 
 check:
 	weaver registry check --v2 --config build/weaver.toml -r build/packages/combined
+
+lookup-table: generate
+	go run . lookup -registry build/packages/combined -out build/semantic_conventions.ndjson $(if $(ELASTICSEARCH_URL),-elasticsearch-url "$(ELASTICSEARCH_URL)")
 
 test:
 	go test ./...
